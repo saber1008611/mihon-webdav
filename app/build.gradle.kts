@@ -54,8 +54,8 @@ android {
     defaultConfig {
         applicationId = "app.mihonW"
 
-        versionCode = 67
-        versionName = "1.0.37"
+        versionCode = 68
+        versionName = "1.0.38"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")

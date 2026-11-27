@@ -70,6 +70,17 @@ class WebDavRandomAccessSource(
      * 默认 null = 用 [url]（**WebDAV 行为逐字不变**）。
      */
     private val stableKey: String? = null,
+    /**
+     * SY --> 2026-10-19：Range 块网格大小（字节）。默认 [READ_CHUNK]（1MB），**zip/cbz 流式行为逐字不变**。
+     *
+     * PDF 流式阅读传 [PDF_READ_CHUNK]（64KB）：深链 PDF 的 `/Prev` 链是**依赖链**（读到第 k 跳的
+     * `/Prev` 才知道第 k+1 跳的偏移），无法并发，每跳一次 Range。实测那本 203 跳的卷：
+     *  - 1MB 网格 → 每跳拉 1MB，203 跳共 **199MB**（只为读 24.8KB 的 xref）；
+     *  - 64KB 网格 → 每跳拉 64KB，203 跳共 **13MB**。
+     * 同时见 [read] 里的大读直取：pdfium 读页面内容流时请求本来就大，按请求原样一次取，不被网格放大。
+     * SY <--
+     */
+    private val readChunk: Int = READ_CHUNK,
 ) : RandomAccessSource {
 
     /**
@@ -142,6 +153,20 @@ class WebDavRandomAccessSource(
 
     private var currentCall: Call? = null
 
+    // SY --> 2026-10-19：流式取证的累加器（只在 close 时打一条 WARN）。
+    // 深链 PDF 的核心指标是「为读 25KB 的 xref 到底拉了多少流量」，必须能从真机日志核对。
+    private var requestCount = 0L
+    private var bytesFetched = 0L
+    private var cacheHits = 0L
+    // SY <--
+
+    // SY --> 2026-10-19：顺序读探测状态。见 [read] 里的自适应块大小说明。
+    /** 上一块数据的末尾（exclusive）；下次 read 若正好从这里开始，视为顺序读。 */
+    private var seqReadEnd = -1L
+    /** 当前顺序读的块大小，逐次翻倍，封顶 READ_CHUNK。 */
+    private var seqChunk = 0
+    // SY <--
+
     override val size: Long
         get() {
             ensureProbed()
@@ -167,17 +192,46 @@ class WebDavRandomAccessSource(
 
             // 缓冲命中：返回可以少于 length（契约允许；调用方据此推进 position）
             sharedCache.get(cacheKey, offset)?.let { win ->
+                cacheHits++
                 val avail = minOf(win.size, length)
                 return win.copyOf(avail)
             }
 
             // 未命中：Range 拉一块（在 total 处截断）。
-            // SY --> 块起点向下对齐 READ_CHUNK 网格：pdfium/zip 多处从相邻偏移各自
+            // SY --> 块起点向下对齐 [readChunk] 网格：pdfium/zip 多处从相邻偏移各自
             // 首读，不对准时会拉出两个交叠块、把对方挤出 LRU（实测 PDF 打开因此
-            // 反复重拉、明显偏慢）。对齐后同一 1MB 区间全局只有一个块，命中率翻倍。
-            val chunkStart = offset / READ_CHUNK * READ_CHUNK
-            val end = (chunkStart + READ_CHUNK - 1L).coerceAtMost(total - 1)
-            val bytes = rangeGet(chunkStart, end)
+            // 反复重拉、明显偏慢）。对齐后同一区间全局只有一个块，命中率翻倍。
+            //
+            // SY 2026-10-19：**顺序读自动放大**。固定小网格对深链是对的（每跳只读几百字节、
+            // 位置离散 → 64KB 足够），但对「顺序读页面内容流」就是灾难：同样读 1MB，
+            // 64KB 网格要 16 次 Range，1MB 网格只要 1 次。
+            // 两种形状必须同时满足，故按访问模式自适应：
+            //  - **跳读**（offset 不接上次取的块尾，典型=沿 `/Prev` 链跳）：按 [readChunk]（64KB）对齐取一块；
+            //  - **顺序读**（offset 正好接上次块尾，典型=pdfium 解析页面内容流）：
+            //    从 64KB 起逐次翻倍，最大到 [READ_CHUNK]（1MB），请求数降到 1/16。
+            // 判据只用「是否连续」，不需要猜格式；跳读时自然退回 64KB。
+            val requestEnd = (offset + length - 1L).coerceAtMost(total - 1)
+            val contiguous = offset == seqReadEnd
+            val (chunkStart, chunkEnd) = when {
+                // 单次请求本身就够大：按请求原样取，不做任何放大/对齐。
+                length >= readChunk -> offset to requestEnd
+                // 顺序读：从上次块尾起，块大小逐次翻倍（封顶 1MB）。
+                contiguous -> {
+                    seqChunk = (maxOf(seqChunk, readChunk) * 2).coerceAtMost(READ_CHUNK)
+                    val end = (offset + seqChunk - 1L).coerceAtMost(total - 1)
+                    offset to end
+                }
+                // 跳读：回到基础网格，按网格向下对齐。
+                else -> {
+                    seqChunk = readChunk
+                    val start = offset / readChunk * readChunk
+                    start to (start + readChunk - 1L).coerceAtMost(total - 1)
+                }
+            }
+            bytesFetched += (chunkEnd - chunkStart + 1)
+            requestCount++
+            val bytes = rangeGet(chunkStart, chunkEnd)
+            seqReadEnd = chunkStart + bytes.size
             // SY <--
             sharedCache.put(cacheKey, chunkStart, bytes)
             // SY --> 返回窗口必须落在请求的 [offset] 上。块是按 READ_CHUNK 网格对齐拉的，
@@ -202,6 +256,17 @@ class WebDavRandomAccessSource(
             fallback?.close()
             fallback = null
         }
+        // SY --> 2026-10-19：流式往来账（WARN 保证 release 可见）。
+        // 深链 PDF 打开后看这一条就知道代价：改前 1MB 网格是 reqs≈203 / net≈190MB，
+        // 改后 64KB 网格应为 reqs≈203+ / net≈13MB。
+        if (requestCount > 0) {
+            logcat(LogPriority.WARN) {
+                "[WebDav] 流式关闭: reqs=$requestCount hits=$cacheHits " +
+                    "net=${bytesFetched}B(${bytesFetched / 1024 / 1024}MB) " +
+                    "chunk=${readChunk / 1024}KB total=${total}B identity=$identity"
+            }
+        }
+        // SY <--
         // SY --> 注意：**不清共享块缓存**。它是「按文件」保留的，正是为了让同一本
         // （尤其 PDF 的固定头部/尾部 xref）下次打开零成本命中。生命周期由全局预算管理。
         // SY <--
@@ -429,8 +494,24 @@ class WebDavRandomAccessSource(
                 .build()
         }
 
-        /** Range 块大小：1MB。比单次回调（256KB）大，摊薄请求数。 */
-        private const val READ_CHUNK = 1024 * 1024
+        /** Range 块大小：1MB。比单次回调（256KB）大，摊薄请求数。zip/cbz 流式用这个。 */
+        const val READ_CHUNK = 1024 * 1024
+
+        /**
+         * SY --> 2026-10-19：PDF 流式阅读专用块大小：64KB。
+         *
+         * 为什么 PDF 要和 zip 用不同网格：两者的「随机读」形状完全不同。
+         *  - zip：一次读中央目录 = 几十 KB 连续读，然后整条条目连续读 → 1MB 网格划算。
+         *  - PDF（**深链**）：pdfium 为找 `startxref` 会沿 `/Prev` 链一跳跳往前读，每跳落在文件里
+         *    完全离散的位置（实测 203 跳均匀散布在 222MB 里，每 16MB 段 13~17 个）。
+         *    每跳只读几百字节，用 1MB 网格就是 203 × 1MB = **199MB**；64KB 网格只需 **13MB**。
+         *
+         * 与 Moeli（Flutter 阅读器，本机逆向核实 `pdf_range_read_cache.dart`）一致：它就是
+         * 64KB 块（`blockIndex << 16`）+ 256 块（16MB）LRU + 4 并发。
+         * 注意这里**不开并发**：`/Prev` 是依赖链，第 k+1 跳的偏移必须读到第 k 跳才知道，并发无意义。
+         * SY <--
+         */
+        const val PDF_READ_CHUNK = 64 * 1024
 
         /**
          * SY --> 共享块缓存的全局字节预算：64MB（旧实现是「每实例 32MB」）。

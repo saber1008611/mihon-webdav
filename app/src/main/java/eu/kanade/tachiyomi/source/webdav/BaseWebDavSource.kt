@@ -120,6 +120,19 @@ abstract class BaseWebDavSource protected constructor(
     protected abstract suspend fun downloadChapterToCache(remotePath: String): File
     protected abstract fun openRangeSource(remotePath: String): RandomAccessSource?
 
+    /**
+     * SY --> 2026-10-19：PDF 流式阅读专用的随机读源（**64KB 块网格**）。
+     *
+     * 默认退回 [openRangeSource]（本地源/未知后端行为不变）。WebDAV 与网盘源 override 成
+     * `readChunk = PDF_READ_CHUNK`：深链 PDF 的 `/Prev` 链每跳只读几百字节，用 1MB 网格会把
+     * 203 跳放大成 199MB，64KB 网格只需 13MB（详见 `WebDavRandomAccessSource.PDF_READ_CHUNK`）。
+     *
+     * **只有 PDF 阅读路径用它**；zip/cbz 流式仍走 [openRangeSource]，块网格逐字不变。
+     * SY <--
+     */
+    protected open fun openPdfRangeSource(remotePath: String): RandomAccessSource? =
+        openRangeSource(remotePath)
+
     /** cover.* 命中后把该文件取到 coverDir，返回落盘文件或 null。 */
     protected abstract suspend fun downloadCoverEntry(actual: CloudSyncEntry, mangaUrl: String, coverDir: File): File?
 
@@ -951,9 +964,10 @@ abstract class BaseWebDavSource protected constructor(
     // WebDAV 与网盘共用；本地图源不override（isDeepChainPdfOrPlaceholder 默认 false，行为不变）。
 
     /**
-     * 已判定「PDF /Prev 链过深、流式不划算」的章节 url（内存级，随进程）。
-     * 深链文件一律走整本下载；下载后归档缓存里就有本地文件，后续打开由
-     * [cachedArchiveFile] 直接命中，不会再次探测。
+     * 已判定「PDF 封面从 Range 抽取代价过高」的章节 url（内存级，随进程）。
+     *
+     * SY 2026-10-19：**语义已收窄**——现在只影响**封面**是否写占位图，不再影响阅读路径。
+     * 阅读路径已统一走流式（见 [openPdfChapter]）。
      */
     private val pdfDeepChainUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -964,60 +978,35 @@ abstract class BaseWebDavSource protected constructor(
     private val pdfStreamableUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
-     * PDF 章节的「**能流式就流式，流式不划算才退回整本下载**」入口。
-     * 判据是 [probePdfStreamability] 量出的 `/Prev` 链长：
-     *  - **浅链**（≤ 默认跳数）→ [PdfChapterHandle.Stream]，首屏几次 Range 往返、零磁盘；
-     *  - **深链**（实测 205 跳，xref 数据散布在 224MB 里）→ [PdfChapterHandle.File] 整本下载兜底。
-     * 判定顺序：① 整本缓存命中 → 直接读；② 已知深链 → 直接下载；③ 已知浅链 → 直接流式（不重探）；
-     * ④ 否则探测一次并记住结论。
+     * PDF 章节的阅读入口：**一律流式**，不整本下载。
+     *
+     * SY --> 2026-10-19 改造（用户选择「纯流式 64KB，不整本下载」）。
+     *
+     * 旧实现在这里用 [probePdfStreamability] 量 `/Prev` 链长，深链（实测 203 跳）就退回整本下载。
+     * 现在取消这条分叉，全部走 [PdfChapterHandle.Stream]，靠 [openPdfRangeSource] 的 64KB 块网格
+     * 把深链的代价从「199MB 流量」压到「13MB 流量 / 203 次 Range」。
+     *
+     * 拿掉的探测带来一个副作用（正向）：旧实现每次打开**未缓存**的 PDF 都要先付 1.5s 探测，
+     * 连那本 684MB 的浅链卷也被拖慢；现在零探测直接开。
+     *
+     * 判定顺序：
+     *  ① 整本缓存命中（用户此前进过下载/曾整本落盘）→ 直接读本地，零请求（本地 pdfium 打开 24ms）；
+     *  ② 否则 → 流式。
      */
     suspend fun openPdfChapter(chapter: SChapter): PdfChapterHandle = withIOContext {
-        // ① 整本缓存命中：零成本（重复打开同一卷就走这条，实测 pdfium 本地打开 24ms）。
+        // ① 整本缓存命中：零成本（纯流式下这一步反而更重要——已落盘就别再走网络）。
         cachedArchiveFile(chapter.url)?.let { cached ->
+            logcat(LogPriority.WARN) { "$name: PDF 命中整本缓存 → 本地读: ${chapter.url}" }
             return@withIOContext PdfChapterHandle.File(
                 UniFile.fromFile(cached)
                     ?: throw IllegalStateException("$name: 无法把缓存文件包装为 UniFile"),
             )
         }
-        // ② 已知深链：直接整本下载。
-        if (pdfDeepChainUrls.contains(chapter.url)) {
-            logcat(LogPriority.WARN) { "$name: PDF 深链（已判过）→ 整本下载: ${chapter.url}" }
-            return@withIOContext PdfChapterHandle.File(getArchiveFile(chapter))
-        }
-        // ③ 已知浅链：直接流式，**不重探**（探测有约 1.5s 固定开销）。
-        if (pdfStreamableUrls.contains(chapter.url)) {
-            logcat(LogPriority.WARN) { "$name: PDF 浅链（已判过）→ 流式: ${chapter.url}" }
-            return@withIOContext PdfChapterHandle.Stream(
-                openRangeSource(chapter.url)
-                    ?: throw IllegalStateException("$name: 未配置或路径不存在：${chapter.url}"),
-            )
-        }
-
-        // ④ 探测链长后二选一。
-        val source = openRangeSource(chapter.url)
-            ?: throw IllegalStateException("$name: 未配置或路径不存在：${chapter.url}")
-        val t0 = System.currentTimeMillis()
-        val probe = runCatching { probePdfStreamability(source) }.getOrNull()
-        val elapsed = System.currentTimeMillis() - t0
-        val size = runCatching { source.size }.getOrDefault(-1L)
-        // `isLocalFallback` 只在 WebDAV/网盘共用的适配器上有（本地源直接本地随机读，没有该状态）。
-        val localFallback = (source as? WebDavRandomAccessSource)?.isLocalFallback == true
-        if (probe != null && (probe.chainEnded || localFallback)) {
-            // `isLocalFallback`：服务器不支持 Range 时适配器已自己整本落盘并转为本地随机读，
-            // 此时链长探测没有意义，且若判成「深链」会再下载第二份。
-            val why = if (probe.chainEnded) "浅链" else "已整本回退"
-            logcat(LogPriority.WARN) {
-                "$name: PDF $why → 流式 hops=${probe.hops} 探测=${elapsed}ms size=${size}B: ${chapter.url}"
-            }
-            pdfStreamableUrls.add(chapter.url)
-            return@withIOContext PdfChapterHandle.Stream(source)
-        }
-        runCatching { source.close() }
-        pdfDeepChainUrls.add(chapter.url)
-        logcat(LogPriority.WARN) {
-            "$name: PDF 深链 → 整本下载 hops=${probe?.hops ?: -1} 探测=${elapsed}ms size=${size}B: ${chapter.url}"
-        }
-        PdfChapterHandle.File(getArchiveFile(chapter))
+        // ② 一律流式（64KB 网格）。
+        PdfChapterHandle.Stream(
+            openPdfRangeSource(chapter.url)
+                ?: throw IllegalStateException("$name: 未配置或路径不存在：${chapter.url}"),
+        )
     }
 
     /** [openPdfChapter] 的两种结果：流式随机读源 / 整本下载后的本地文件。 */
@@ -1038,7 +1027,7 @@ abstract class BaseWebDavSource protected constructor(
         val path = targetPath.trimStart('/')
         if (pdfDeepChainUrls.contains(path)) return true
         if (pdfStreamableUrls.contains(path)) return false
-        val source = openRangeSource(path) ?: return false
+        val source = openPdfRangeSource(path) ?: return false
         return try {
             val probe = runCatching {
                 probePdfStreamability(source, maxHops = COVER_PDF_PROBE_HOPS, timeBudgetMs = COVER_PDF_PROBE_BUDGET_MS)

@@ -111,7 +111,19 @@ abstract class BaseNetdiskSource protected constructor(
             }
     }
 
-    override fun openRangeSource(remotePath: String): RandomAccessSource? {
+    override fun openRangeSource(remotePath: String): RandomAccessSource? = newRangeSource(remotePath)
+
+    // SY --> 2026-10-19：PDF 阅读专用 64KB 网格（深链 /Prev 链每跳只读几百字节，
+    // 1MB 网格会把 203 跳放大成 199MB；64KB 只需 13MB）。zip/cbz 仍走 openRangeSource 的 1MB。
+    override fun openPdfRangeSource(remotePath: String): RandomAccessSource? =
+        newRangeSource(remotePath, WebDavRandomAccessSource.PDF_READ_CHUNK)
+    // SY <--
+
+    private fun newRangeSource(
+        remotePath: String,
+        // SY 2026-10-19：只给 PDF 阅读传 64KB；默认 1MB，保证 zip/cbz 流式行为逐字不变。
+        readChunk: Int = WebDavRandomAccessSource.READ_CHUNK,
+    ): RandomAccessSource? {
         if (!isConfigured()) return null
         val id = lastId(remotePath)
         return WebDavRandomAccessSource(
@@ -133,6 +145,7 @@ abstract class BaseNetdiskSource protected constructor(
             stableKey = "$id:$remotePath:${namesById[id].orEmpty()}",
             fallbackCacheDir = File(context.cacheDir, FALLBACK_SUBDIR),
             cacheMaxBytes = FALLBACK_CACHE_BYTES,
+            readChunk = readChunk,
         )
     }
 
@@ -264,6 +277,9 @@ abstract class BaseNetdiskSource protected constructor(
     suspend fun delegateListFiles(path: String): List<CloudSyncEntry> = listFiles(path)
 
     fun delegateOpenRangeSource(path: String): RandomAccessSource? = openRangeSource(path)
+
+    // SY 2026-10-19：PDF 阅读专用（64KB 网格），由 WebDavSource 的 openPdfRangeSource 委托进来。
+    fun delegateOpenPdfRangeSource(path: String): RandomAccessSource? = openPdfRangeSource(path)
 
     suspend fun delegateDownloadChapterToCache(remotePath: String): File = downloadChapterToCache(remotePath)
 

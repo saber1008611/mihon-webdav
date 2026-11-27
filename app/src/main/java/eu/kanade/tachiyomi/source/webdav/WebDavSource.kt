@@ -339,14 +339,28 @@ class WebDavSource(
     // ===================== 远端独有：PDF 流式路由 =====================
 
     /** 共用的 Range 随机读源工厂：流式章节（zip/cbz、pdf）都从这里出。 */
-    private fun newRangeSource(config: CloudSyncConfig, remotePath: String): WebDavRandomAccessSource =
+    // SY --> 2026-10-19：PDF 阅读走 64KB 网格（见 openPdfRangeSource），zip/cbz 仍用 1MB。
+    override fun openPdfRangeSource(remotePath: String): RandomAccessSource? {
+        netdiskFor(remotePath)?.let { return it.delegateOpenPdfRangeSource(innerPath(remotePath)) }
+        val (config, _) = configOrNull() ?: return null
+        return newRangeSource(config, remotePath, WebDavRandomAccessSource.PDF_READ_CHUNK)
+    }
+
+    private fun newRangeSource(
+        config: CloudSyncConfig,
+        remotePath: String,
+        // SY 2026-10-19：只给 PDF 阅读传 64KB；默认值保持 1MB，zip/cbz 流式行为逐字不变。
+        readChunk: Int = WebDavRandomAccessSource.READ_CHUNK,
+    ): WebDavRandomAccessSource =
         WebDavRandomAccessSource(
             url = cloudSyncService.resolveFileUrl(config, remotePath),
             username = config.username,
             password = config.password,
             fallbackCacheDir = File(context.cacheDir, FALLBACK_SUBDIR),
             cacheMaxBytes = FALLBACK_CACHE_BYTES,
+            readChunk = readChunk,
         )
+    // SY <--
 
     // SY --> 2026-10-05：openPdfChapter / PdfChapterHandle / cachedArchiveFile / isDeepChainPdf /
     // extractPdfFirstPageFromLocal 已上提到 BaseWebDavSource（网盘源 115/夸克共用同一套逻辑）。
