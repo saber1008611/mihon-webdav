@@ -47,6 +47,9 @@ fun BrowseSourceToolbar(
     onClickInvertSelection: () -> Unit = {},
     onClickUnselectAll: () -> Unit = {},
     // SY <--
+    // SY --> 2026-11-27：图源名同一行改为可横滑的图源切换条（未传时用普通标题）
+    titleContent: (@Composable () -> Unit)? = null,
+    // SY <--
 ) {
     // Avoid capturing unstable source in actions lambda
     val title = source?.name
@@ -87,7 +90,7 @@ fun BrowseSourceToolbar(
 
     SearchToolbar(
         navigateUp = navigateUp,
-        titleContent = { AppBarTitle(title) },
+        titleContent = { titleContent?.invoke() ?: AppBarTitle(title) },
         searchQuery = searchQuery,
         onChangeSearchQuery = onSearchQueryChange,
         onSearch = onSearch,

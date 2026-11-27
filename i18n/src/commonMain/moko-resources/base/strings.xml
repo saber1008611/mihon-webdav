@@ -270,6 +270,10 @@
     <string name="pref_relative_format_summary">\"%1$s\" instead of \"%2$s\"</string>
     <string name="pref_date_format">Date format</string>
     <string name="pref_display_images_description">Render images in manga descriptions</string>
+    <!-- SY 2026-11-27 quick browse -->
+    <string name="pref_quick_browse">Quick browse</string>
+    <string name="pref_quick_browse_summary">Open the last used source when tapping Browse</string>
+    <!-- SY end -->
 
     <string name="pref_manage_notifications">Manage notifications</string>
     <string name="pref_app_language">App language</string>

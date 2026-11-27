@@ -1,8 +1,13 @@
 package eu.kanade.tachiyomi.ui.browse.source.browse
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -24,15 +29,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.style.TextOverflow
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
@@ -45,6 +53,9 @@ import eu.kanade.presentation.category.components.ChangeCategoryDialog
 import eu.kanade.presentation.manga.DuplicateMangaDialog
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
+import eu.kanade.tachiyomi.source.netdisk.aliyun.AliyunPanSource
+import eu.kanade.tachiyomi.source.netdisk.cloud115open.Cloud115OpenSource
+import eu.kanade.tachiyomi.source.netdisk.quark.QuarkSource
 import eu.kanade.tachiyomi.source.webdav.LocalWebDavSource
 import eu.kanade.tachiyomi.source.webdav.WebDavSource
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -56,6 +67,8 @@ import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlin.math.abs
+import mihon.app.di.appGraph
 import mihon.feature.migration.dialog.MigrateMangaDialog
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.FilterList
@@ -67,6 +80,7 @@ import mihon.presentation.core.util.collectAsLazyPagingItems
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.library.model.LibraryDisplayMode
+import tachiyomi.domain.source.model.Source as DomainSource
 import tachiyomi.domain.source.model.StubSource
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -75,6 +89,7 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.LoadingScreen
 import eu.kanade.tachiyomi.source.netdisk.BaseNetdiskSource
 import tachiyomi.source.local.LocalSource
+import tachiyomi.source.local.isLocal
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
@@ -86,6 +101,50 @@ import eu.kanade.presentation.more.settings.screen.CloudSyncDirectoryPicker
 import eu.kanade.tachiyomi.util.system.toast
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
+
+/**
+ * SY --> 2026-11-27：图源名同一行的横向切换条。
+ *
+ * - 点击任一名片直接切到该图源；
+ * - 本行只做普通横向滚动，不再用滑动切前/后源（该手势已移到漫画列表区域）；
+ * - 选中项变化时自动滚到可见位置。
+ */
+@Composable
+private fun SourceSwitcherStrip(
+    sources: List<DomainSource>,
+    currentSourceId: Long,
+    onSelect: (Long) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(currentSourceId, sources.size) {
+        val index = sources.indexOfFirst { it.id == currentSourceId }
+        if (index >= 0) listState.animateScrollToItem(index)
+    }
+
+    LazyRow(
+        state = listState,
+        userScrollEnabled = true,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+    ) {
+        items(sources, key = { it.id }) { source ->
+            FilterChip(
+                selected = source.id == currentSourceId,
+                onClick = {
+                    if (source.id != currentSourceId) onSelect(source.id)
+                },
+                label = {
+                    Text(
+                        text = source.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+            )
+        }
+    }
+}
+// SY <--
 
 data class BrowseSourceScreen(
     val sourceId: Long,
@@ -164,6 +223,31 @@ data class BrowseSourceScreen(
 
         // SY --> 文件夹视图：添加文件夹
         val context = LocalContext.current
+        // SY --> 2026-11-27：与「浏览 → 图源」同口径的已安装图源列表，用于顶栏横滑切换
+        val switchSources by produceState(initialValue = emptyList<DomainSource>(), context) {
+            context.appGraph.getEnabledSources.subscribe().collect { all ->
+                value = all.filterNot {
+                    it.isStub || it.isLocal() ||
+                        it.id == WebDavSource.ID ||
+                        it.id == QuarkSource.ID ||
+                        it.id == AliyunPanSource.ID ||
+                        it.id == Cloud115OpenSource.ID
+                }.distinctBy { it.id }
+            }
+        }
+        // SY <--
+        // SY --> 2026-11-27：切源统一入口——顶栏图源名只点击切换；列表滑动切前/后一个（阈值加倍）
+        val onSwitchSource: (Long) -> Unit = { id ->
+            if (id != sourceId) navigator.replace(BrowseSourceScreen(id, null))
+        }
+        val onSwipeSwitchSource: (Float) -> Unit = { dx ->
+            val current = switchSources.indexOfFirst { it.id == sourceId }
+            if (current >= 0) {
+                val target = current + if (dx < 0) 1 else -1
+                if (target in switchSources.indices) onSwitchSource(switchSources[target].id)
+            }
+        }
+        // SY <--
         var showAddFolderDialog by remember { mutableStateOf(false) }
         val addLocalFolderLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenDocumentTree(),
@@ -248,6 +332,17 @@ data class BrowseSourceScreen(
                             viewModel.invertSelection(ids)
                         },
                         onClickUnselectAll = viewModel::clearSelection,
+                        // SY <--
+                        // SY --> 2026-11-27：图源名同一行换成可横滑的图源切换条
+                        titleContent = if (switchSources.any { it.id == sourceId }) {
+                            {
+                                SourceSwitcherStrip(
+                                    sources = switchSources,
+                                    currentSourceId = sourceId,
+                                    onSelect = onSwitchSource,
+                                )
+                            }
+                        } else null,
                         // SY <--
                     )
 
@@ -377,6 +472,21 @@ data class BrowseSourceScreen(
             },
             // SY <--
         ) { paddingValues ->
+            // SY --> 2026-11-27：滑动切前/后源只作用在漫画列表区域；阈值 112f（原顶栏 56f 的两倍）
+            Box(
+                modifier = Modifier.pointerInput(switchSources, sourceId) {
+                    var totalDx = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { totalDx = 0f },
+                        onHorizontalDrag = { _, dx -> totalDx += dx },
+                        onDragEnd = {
+                            if (switchSources.size >= 2 && abs(totalDx) >= 112f) {
+                                onSwipeSwitchSource(totalDx)
+                            }
+                        },
+                    )
+                },
+            ) {
             // SY --> 文件夹视图：先展示文件夹网格（取内部首图作封面），点进才是漫画列表
             if (state.folders != null) {
                 SourceFoldersContent(
@@ -429,7 +539,9 @@ data class BrowseSourceScreen(
                 )
             }
             // SY <--
+            }
         }
+        // SY <--
 
         val onDismissRequest = { viewModel.setDialog(null) }
         when (val dialog = state.dialog) {

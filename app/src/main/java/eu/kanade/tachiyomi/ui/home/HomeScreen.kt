@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.home
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -68,7 +69,12 @@ import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabNavigator
 import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.util.isTabletUi
+import eu.kanade.tachiyomi.source.netdisk.aliyun.AliyunPanSource
+import eu.kanade.tachiyomi.source.netdisk.cloud115open.Cloud115OpenSource
+import eu.kanade.tachiyomi.source.netdisk.quark.QuarkSource
+import eu.kanade.tachiyomi.source.webdav.WebDavSource
 import eu.kanade.tachiyomi.ui.browse.BrowseTab
+import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
 import eu.kanade.tachiyomi.ui.download.DownloadQueueScreen
 import eu.kanade.tachiyomi.ui.history.HistoryTab
 import eu.kanade.tachiyomi.ui.library.LibraryTab
@@ -78,6 +84,7 @@ import eu.kanade.tachiyomi.ui.updates.UpdatesTab
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
@@ -85,6 +92,7 @@ import soup.compose.material.motion.animation.materialFadeThroughIn
 import soup.compose.material.motion.animation.materialFadeThroughOut
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.pluralStringResource
+import tachiyomi.source.local.isLocal
 
 object HomeScreen : Screen() {
 
@@ -105,6 +113,30 @@ object HomeScreen : Screen() {
         BrowseTab,
         MoreTab,
     )
+
+    /**
+     * SY --> 2026-11-27 快速浏览：挑一个「能打开」的图源。
+     *
+     * 口径与「浏览 → 图源」完全一致（本地 / WebDAV / 网盘源从该列表排除），
+     * 最近使用的图源只要在列表里就优先；不在（或首次使用）则随机挑一个已启用图源。
+     */
+    private suspend fun resolveQuickBrowseSourceId(context: Context): Long? = runCatching {
+        val graph = context.appGraph
+        val candidates = graph.getEnabledSources.subscribe()
+            .first()
+            .filterNot {
+                it.isStub || it.isLocal() ||
+                    it.id == WebDavSource.ID ||
+                    it.id == QuarkSource.ID ||
+                    it.id == AliyunPanSource.ID ||
+                    it.id == Cloud115OpenSource.ID
+            }
+            .distinctBy { it.id }
+        if (candidates.isEmpty()) return@runCatching null
+        val lastUsed = graph.sourcePreferences.lastUsedSource.get()
+        candidates.firstOrNull { it.id == lastUsed }?.id ?: candidates.random().id
+    }.getOrNull()
+    // SY <--
 
     @Composable
     override fun Content() {
@@ -136,6 +168,40 @@ object HomeScreen : Screen() {
                 val isNavVisible = navigationSuiteState.currentValue == NavigationSuiteScaffoldValue.Visible
 
                 val scope = rememberCoroutineScope()
+                val context = LocalContext.current
+
+                // SY --> 2026-11-27 快速浏览：底栏「浏览」在开关打开时直达图源漫画列表
+                fun onTabClicked(tab: eu.kanade.presentation.util.Tab, selected: Boolean) {
+                    if (tab !is BrowseTab || !context.appGraph.uiPreferences.quickBrowse.get()) {
+                        if (!selected) {
+                            tabNavigator.current = tab
+                        } else {
+                            scope.launch { tab.onReselect(navigator) }
+                        }
+                        return
+                    }
+                    scope.launch {
+                        val sourceId = resolveQuickBrowseSourceId(context)
+                        if (sourceId == null) {
+                            if (!selected) {
+                                tabNavigator.current = tab
+                            } else {
+                                tab.onReselect(navigator)
+                            }
+                            return@launch
+                        }
+                        // 保持底栏高亮在「浏览」，与从图源列表点进来的层级一致
+                        tabNavigator.current = BrowseTab
+                        val target = BrowseSourceScreen(sourceId, null)
+                        when (val last = navigator.lastItem) {
+                            is BrowseSourceScreen -> {
+                                if (last.sourceId != sourceId) navigator.replace(target)
+                            }
+                            else -> navigator.push(target)
+                        }
+                    }
+                }
+                // SY <--
 
                 // SY --> 2026-10-03 灰调外框
                 // 顶栏总高 = 状态栏 inset + Material3 TopAppBar 的 64dp。
@@ -185,13 +251,7 @@ object HomeScreen : Screen() {
                                         val selected = tabNavigator.current::class == tab::class
                                         NavigationBarItem(
                                             selected = selected,
-                                            onClick = {
-                                                if (!selected) {
-                                                    tabNavigator.current = tab
-                                                } else {
-                                                    scope.launch { tab.onReselect(navigator) }
-                                                }
-                                            },
+                                            onClick = { onTabClicked(tab, selected) },
                                             icon = { NavIcon(tab) },
                                             label = { NavLabel(tab) },
                                         )
@@ -275,13 +335,7 @@ object HomeScreen : Screen() {
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .clickable(
-                                                    onClick = {
-                                                        if (!selected) {
-                                                            tabNavigator.current = tab
-                                                        } else {
-                                                            scope.launch { tab.onReselect(navigator) }
-                                                        }
-                                                    },
+                                                    onClick = { onTabClicked(tab, selected) },
                                                 )
                                                 .padding(vertical = 4.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,

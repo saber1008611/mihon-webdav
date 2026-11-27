@@ -148,6 +148,13 @@ object SettingsAppearanceScreen : SearchableSettings {
                     preference = uiPreferences.imagesInDescription,
                     title = stringResource(MR.strings.pref_display_images_description),
                 ),
+                // SY --> 2026-11-27：快速浏览
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = uiPreferences.quickBrowse,
+                    title = stringResource(MR.strings.pref_quick_browse),
+                    subtitle = stringResource(MR.strings.pref_quick_browse_summary),
+                ),
+                // SY <--
             ),
         )
     }

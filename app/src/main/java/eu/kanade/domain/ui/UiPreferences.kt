@@ -42,6 +42,10 @@ class UiPreferences(
 
     val imagesInDescription: Preference<Boolean> = preferenceStore.getBoolean("pref_render_images_description", true)
 
+    // SY --> 2026-11-27：快速浏览——点「浏览」直接进入最近使用的图源（无则随机一个可用图源）
+    val quickBrowse: Preference<Boolean> = preferenceStore.getBoolean("pref_quick_browse", false)
+    // SY <--
+
     companion object {
         fun dateFormat(format: String): DateTimeFormatter = when (format) {
             "" -> DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT)
