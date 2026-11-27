@@ -10,6 +10,18 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - `Fixed` - for any bug fixes.
 - `Other` - for technical stuff.
 
+## [mihonW 1.0.40] - 2026-11-27
+### Added
+- 更多 → 设置 → 外观 新增「快速浏览」开关（默认关）：开启后点击底部「浏览」直接进入最近使用的图源；无最近使用或不可用时，从已启用图源中随机进入一个。
+- 图源漫画列表顶栏在图源名同一行横排其他已安装图源，点击名字即可切换图源；切换会重建页面，筛选/页码/选择状态正确重置。
+
+### Changed
+- 图源名那一行的左右滑动改为普通横向滚动，不再切换图源。
+- 切换前一个/后一个图源的左右滑动手势移到漫画列表区域，触发距离从 56px 提高到 112px，避免误滑。
+
+### Fixed
+- PDF 阅读统一走 64KB 块网格流式，去掉 `/Prev` 链探测，降低 WebDAV/网盘深链流量。
+
 ## [Unreleased]
 ### Added
 - Add `id:` prefix search to remaining trackers (AniList, Bangumi, Kitsu, MangaUpdates, Shikimori, and Hikka) ([@MajorTanya](https://github.com/MajorTanya)) ([#3776](https://github.com/mihonapp/mihon/pull/3776))
